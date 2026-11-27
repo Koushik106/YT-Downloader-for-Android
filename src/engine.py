@@ -1,0 +1,506 @@
+"""Download logic. No UI code here."""
+
+import hashlib
+import heapq
+import html
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+from fractions import Fraction
+from pathlib import Path
+
+# Label -> preferred resolution (None means the highest available)
+QUALITIES = {"Best": None, "1080p": 1080, "720p": 720, "480p": 480, "Audio": None}
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+class QuietLogger:
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        print(message)
+
+    def error(self, message):
+        print(message)
+
+
+def format_bytes(num) -> str:
+    if not num or num <= 0:
+        return "—"
+    size = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def format_seconds(seconds) -> str:
+    if seconds is None or seconds < 0:
+        return "—"
+    mins, secs = divmod(int(seconds), 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}h {mins:02d}m"
+    return f"{mins}m {secs:02d}s" if mins else f"{secs}s"
+
+
+def simple_error(raw: str) -> str:
+    msg = raw.lower()
+    rules = [
+        (("http error 429", "too many requests"),
+         "Too many requests. Wait a while, then retry."),
+        (("not a bot",), "YouTube wants a bot check. Wait a while, then retry."),
+        (("confirm your age", "age-restricted"),
+         "Age-restricted videos can't be downloaded."),
+        (("private video", "members-only", "sign in"),
+         "This video needs a login. Only public videos are supported."),
+        (("not available in your country", "geo restrict", "geo-restrict"),
+         "This video is blocked in your region."),
+        (("live event", "premieres in", "is live"),
+         "Live streams and premieres aren't supported yet."),
+        (("video unavailable", "has been removed"),
+         "This video is unavailable or was removed."),
+        (("unsupported url", "not a valid url"),
+         "That link isn't valid or supported."),
+        (("requested format is not available", "no video formats"),
+         "No downloadable format found. Try another quality or update the app."),
+        (("no space left",), "Not enough free storage."),
+        (("permission denied",), "The app isn't allowed to save the file."),
+        (("timed out", "failed to resolve", "connection", "network is unreachable"),
+         "Network problem. Check your internet and retry."),
+    ]
+    for needles, text in rules:
+        if any(n in msg for n in needles):
+            return text
+    return "Download failed: " + raw.replace("ERROR: ", "")[:160]
+
+
+def save_directory(is_android: bool) -> Path:
+    """Public Downloads folder, or private app storage if Android refuses."""
+    if not is_android:
+        folder = Path.home() / "Downloads"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    public = Path("/storage/emulated/0/Download/YTDownloader")
+    try:
+        public.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=public):
+            pass
+        return public
+    except OSError:
+        base = os.environ.get("FLET_APP_STORAGE_DATA") or tempfile.gettempdir()
+        private = Path(base) / "downloads"
+        private.mkdir(parents=True, exist_ok=True)
+        return private
+
+
+TIMING = re.compile(
+    r"((?:\d+:)?\d{1,2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{3})"
+)
+
+
+def _milliseconds(stamp: str) -> int:
+    seconds = 0.0
+    for piece in stamp.replace(",", ".").split(":"):
+        seconds = seconds * 60 + float(piece)
+    return round(seconds * 1000)
+
+
+def parse_subtitles(text: str, rolling: bool = False) -> list:
+    """Read SRT or WebVTT into [start_ms, end_ms, text] cues.
+
+    rolling=True removes the repeated lines in automatic WebVTT captions.
+    """
+    cues = []
+    previous = []
+    lines = text.replace("\ufeff", "").splitlines()
+    index = 0
+    while index < len(lines):
+        match = TIMING.search(lines[index])
+        index += 1
+        if not match:
+            continue
+        body = []
+        while index < len(lines) and lines[index] != "":
+            if TIMING.search(lines[index]):
+                break
+            clean = html.unescape(re.sub(r"<[^>]*>", "", lines[index])).strip()
+            if clean and not (
+                index + 1 < len(lines) and clean.isdigit()
+                and TIMING.search(lines[index + 1])
+            ):
+                body.append(clean)
+            index += 1
+        shown = [x for x in body if x not in previous] if rolling else body
+        if body:
+            previous = body
+        start, end = map(_milliseconds, match.groups())
+        if shown and end > start:
+            cues.append([start, end, "\n".join(shown)])
+    cues.sort(key=lambda cue: cue[0])
+    # MP4 subtitles can't overlap, so end each cue when the next one starts
+    for cue, following in zip(cues, cues[1:]):
+        cue[1] = min(cue[1], following[0])
+    return [cue for cue in cues if cue[1] > cue[0]]
+
+
+def _subtitle_packets(cues, stream):
+    """Build MP4 timed-text packets: 2-byte length, then UTF-8 text."""
+    import av
+
+    position = 0
+    entries = []
+    for start, end, text in cues:
+        if start > position:
+            entries.append((position, start, ""))  # blank gap between lines
+        entries.append((start, end, text))
+        position = end
+    for start, end, text in entries:
+        data = text.encode()[:65535]
+        packet = av.Packet(len(data).to_bytes(2, "big") + data)
+        packet.pts = packet.dts = start
+        packet.duration = end - start
+        packet.time_base = Fraction(1, 1000)
+        yield start / 1000, 99, packet, stream
+
+
+def merge_to_mp4(sources, output: Path, check=lambda: None, cues=None):
+    """Copy streams into one MP4 without re-encoding.
+
+    sources is a list of (path, "video" or "audio").
+    """
+    import av
+
+    inputs = []
+    try:
+        with av.open(str(output), "w", format="mp4") as target:
+            streams = []
+            for index, (path, kind) in enumerate(sources):
+                container = av.open(str(path))
+                inputs.append(container)
+                found = getattr(container.streams, kind)
+                if not found:
+                    raise RuntimeError(f"No {kind} stream in the downloaded file")
+                source = found[0]
+                streams.append((index, container, source,
+                                target.add_stream_from_template(source)))
+
+            text_stream = None
+            if cues:
+                text_stream = target.add_mux_stream("mov_text")
+                text_stream.time_base = Fraction(1, 1000)
+                text_stream.metadata["language"] = "eng"
+
+            def packets(index, container, source, out_stream):
+                for packet in container.demux(source):
+                    if packet.dts is None:
+                        continue
+                    when = float(packet.dts * packet.time_base)
+                    yield when, index, packet, out_stream
+
+            # Interleave by timestamp so the file plays smoothly
+            inputs_by_time = [packets(*s) for s in streams]
+            if text_stream is not None:
+                inputs_by_time.append(_subtitle_packets(cues, text_stream))
+            merged = heapq.merge(*inputs_by_time, key=lambda item: item[:2])
+            for count, (_, _, packet, out_stream) in enumerate(merged):
+                if count % 200 == 0:
+                    check()
+                packet.stream = out_stream
+                target.mux(packet)
+    finally:
+        for container in inputs:
+            container.close()
+
+
+def pick_subtitle(info: dict):
+    """Manual English subtitles first, then original automatic captions."""
+    manual = info.get("subtitles") or {}
+    auto = info.get("automatic_captions") or {}
+    candidates = [
+        (lang, manual[lang]) for lang in manual
+        if lang == "en" or lang.startswith("en-")
+    ] + [(lang, auto[lang]) for lang in ("en-orig", "en") if lang in auto]
+    for lang, formats in candidates:
+        automatic = lang not in manual
+        for ext in ("srt", "vtt"):
+            for item in formats:
+                url = item.get("url") or ""
+                if (item.get("ext") == ext and url and "tlang=" not in url
+                        and not str(item.get("protocol", "")).startswith("m3u8")):
+                    return {**item, "automatic": automatic}
+    return None
+
+
+def copy_to_unique(source: Path, folder: Path, stem: str, ext: str) -> Path:
+    """Copy without ever overwriting an existing file."""
+    for number in range(1, 1000):
+        suffix = "" if number == 1 else f" ({number})"
+        target = folder / f"{stem}{suffix}.{ext}"
+        try:
+            handle = open(target, "xb")
+        except FileExistsError:
+            continue
+        try:
+            with handle, open(source, "rb") as reader:
+                shutil.copyfileobj(reader, handle, 1024 * 1024)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return target
+    raise OSError("Too many files with the same name")
+
+
+class DownloadTask(threading.Thread):
+    """Runs one download. The UI reads the public attributes."""
+
+    def __init__(self, url: str, quality: str, folder: Path):
+        super().__init__(daemon=True)
+        self.url = url
+        self.quality = quality
+        self.folder = folder
+
+        self.state = "running"  # running, done, failed, cancelled
+        self.stage = "Fetching video info"
+        self.detail = ""
+        self.title = ""
+        self.progress = None  # 0.0 - 1.0, None = unknown
+        self.result = None
+        self.error = ""
+        self.note = ""
+        self.resolution = ""  # what is really being downloaded, e.g. "720p"
+
+        self._running = threading.Event()
+        self._running.set()
+        self._cancel = threading.Event()
+
+        base = os.environ.get("FLET_APP_STORAGE_TEMP") or tempfile.gettempdir()
+        key = hashlib.sha1(f"{url}|{quality}".encode()).hexdigest()[:12]
+        self.temp = Path(base) / f"ytdl-{key}"
+
+    @property
+    def quality_label(self) -> str:
+        if not self.resolution or self.quality == "Audio":
+            return self.quality
+        if self.quality == "Best":
+            return f"Best · {self.resolution}"
+        if self.quality == self.resolution:
+            return self.quality
+        return f"{self.quality} · got {self.resolution}"
+
+    @property
+    def paused(self) -> bool:
+        return not self._running.is_set()
+
+    def toggle_pause(self):
+        if self.paused:
+            self._running.set()
+        else:
+            self._running.clear()
+
+    def cancel(self):
+        self._cancel.set()
+        self._running.set()
+
+    def check(self):
+        self._running.wait()
+        if self._cancel.is_set():
+            raise DownloadCancelled()
+
+    def options(self) -> dict:
+        resolution = QUALITIES[self.quality]
+        sort = [f"res:{resolution}" if resolution else "res",
+                "vcodec:h264", "acodec:aac", "proto:https"]
+        return {
+            "format": "ba[ext=m4a]/ba/b" if self.quality == "Audio"
+                      else "bv+ba/b/bv/ba",
+            "format_sort": sort,
+            "noplaylist": True,
+            "extract_flat": "in_playlist",
+            "continuedl": True,
+            "retries": 10,
+            "fragment_retries": 10,
+            "skip_unavailable_fragments": False,
+            "socket_timeout": 30,
+            "sleep_interval_requests": 0.75,
+            # Android has no JavaScript runtime. Disable it on the PC too,
+            # so testing there behaves like the phone.
+            "js_runtimes": {},
+            "logger": QuietLogger(),
+            "noprogress": True,
+        }
+
+    def run(self):
+        try:
+            self._download()
+            self.state = "done"
+            shutil.rmtree(self.temp, ignore_errors=True)
+        except Exception as exc:
+            if self._cancel.is_set():
+                self.state = "cancelled"
+                shutil.rmtree(self.temp, ignore_errors=True)
+            else:
+                # Keep partial files so a retry can resume
+                print(f"Download error: {exc!r}")
+                self.error = simple_error(str(exc))
+                self.state = "failed"
+
+    def _download(self):
+        import yt_dlp
+
+        with yt_dlp.YoutubeDL(self.options()) as ydl:
+            self.check()
+            info = ydl.extract_info(self.url, download=False)
+            self.check()
+            self.process(ydl, info)
+
+    def process(self, ydl, info: dict):
+        from yt_dlp.utils import sanitize_filename
+
+        if info.get("_type") == "playlist":
+            raise RuntimeError("Playlists aren't supported. Paste a single video link.")
+        if info.get("is_live"):
+            raise RuntimeError("This is live")
+
+        self.title = info.get("title") or "video"
+        self.temp.mkdir(parents=True, exist_ok=True)
+        parts = info.get("requested_formats") or [info]
+        for part in parts:
+            edges = [e for e in (part.get("width"), part.get("height")) if e]
+            if edges and part.get("vcodec") != "none":
+                # The short edge names the quality, also for vertical videos
+                self.resolution = f"{min(edges)}p"
+        sizes = [p.get("filesize") or p.get("filesize_approx") or 0 for p in parts]
+        total = sum(sizes) if all(sizes) else 0
+        current = {"index": 0}
+        done_bytes = {}
+
+        def hook(data):
+            self.check()
+            index = current["index"]
+            have = data.get("downloaded_bytes") or 0
+            part_total = (data.get("total_bytes")
+                          or data.get("total_bytes_estimate") or 0)
+            if data.get("status") == "finished":
+                have = have or part_total
+            done_bytes[index] = have
+            if total:
+                have, whole = sum(done_bytes.values()), total
+                self.progress = min(have / whole, 1.0)
+            else:
+                whole = part_total
+                self.progress = (
+                    (index + min(have / whole, 1.0)) / len(parts) if whole else None
+                )
+            speed = data.get("speed")
+            eta = (max(whole - have, 0) / speed) if speed and whole else None
+            size = format_bytes(have)
+            if whole:
+                size += f" / {format_bytes(whole)}"
+            self.detail = f"{size}  •  {format_seconds(eta)} left"
+
+        ydl.add_progress_hook(hook)
+
+        files = []
+        for index, part in enumerate(parts):
+            self.check()
+            current["index"] = index
+            audio = part.get("vcodec") == "none"
+            self.stage = "Downloading audio" if audio else "Downloading video"
+            path = self.temp / f"part{index}-{part.get('format_id', 'x')}.{part['ext']}"
+            part_info = {**info, **part}
+            part_info.pop("requested_formats", None)
+            if not path.exists():
+                success, _ = ydl.dl(str(path), part_info)
+                if not success:
+                    raise RuntimeError("Connection lost while downloading")
+            files.append((path, part))
+
+        subtitle = None
+        if self.quality != "Audio":
+            subtitle = self._fetch_subtitle(ydl, info)
+
+        self.check()
+        self.stage = "Finishing file"
+        self.detail = "Please wait"
+        self.progress = None
+        output = self.temp / "merged.mp4"
+        path, part = files[0]
+        is_hls = str(part.get("protocol", "")).startswith("m3u8")
+        sidecar = None
+
+        if self.quality == "Audio":
+            if part.get("vcodec") == "none" and not is_hls:
+                output, ext = path, part["ext"]
+            else:
+                merge_to_mp4([(path, "audio")], output, self.check)
+                ext = "m4a"
+        else:
+            if len(files) == 2:
+                sources = [(files[0][0], "video"), (files[1][0], "audio")]
+            else:
+                sources = [(path, kind) for kind, codec
+                           in (("video", "vcodec"), ("audio", "acodec"))
+                           if part.get(codec) != "none"]
+            ext = "mp4"
+            embedded = False
+            if subtitle:
+                try:
+                    self.stage = "Adding subtitles"
+                    merge_to_mp4(sources, output, self.check, subtitle[1])
+                    embedded = True
+                    self.note = "English subtitles added"
+                except DownloadCancelled:
+                    raise
+                except Exception as exc:
+                    print(f"Could not embed subtitles: {exc!r}")
+                    sidecar = subtitle[0]
+            else:
+                self.note = "No English subtitles available"
+            if not embedded:
+                if len(files) == 2 or is_hls:
+                    merge_to_mp4(sources, output, self.check)
+                else:
+                    output, ext = path, part["ext"]
+
+        self.check()
+        stem = sanitize_filename(self.title).strip(". ") or "video"
+        # Android limits file names to 255 bytes
+        stem = stem.encode()[:150].decode(errors="ignore").strip() or "video"
+        self.result = copy_to_unique(output, self.folder, stem, ext)
+        if sidecar:
+            try:
+                copy_to_unique(sidecar, self.folder, self.result.stem,
+                               sidecar.suffix[1:])
+                self.note = "Subtitles saved as a separate file"
+            except OSError as exc:
+                print(f"Subtitle skipped: {exc}")
+        self.detail = format_bytes(self.result.stat().st_size)
+        self.progress = 1.0
+
+    def _fetch_subtitle(self, ydl, info: dict):
+        """Return (file, cues) or None. Never fails the download."""
+        item = pick_subtitle(info)
+        if not item:
+            return None
+        try:
+            self.stage = "Downloading subtitles"
+            path = self.temp / f"subtitle.{item['ext']}"
+            with ydl.urlopen(item["url"]) as response:
+                path.write_bytes(response.read())
+            cues = parse_subtitles(
+                path.read_text(encoding="utf-8", errors="replace"),
+                rolling=item["automatic"] and item["ext"] == "vtt",
+            )
+            return (path, cues) if cues else None
+        except Exception as exc:
+            print(f"Subtitle skipped: {exc}")
+            return None
