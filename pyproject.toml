@@ -1,6 +1,6 @@
 [project]
 name = "yt-downloader"
-version = "1.1.0"
+version = "1.2.0"
 description = "Video and audio downloader built with Flet and yt-dlp"
 requires-python = ">=3.12"
 dependencies = [
@@ -9,6 +9,7 @@ dependencies = [
     "yt-dlp>=2026.11.23",
     "certifi",
     "av==19.0.2",
+    "flet-share-link",
 ]
 
 [tool.flet]
@@ -17,6 +18,10 @@ product = "YT Downloader"
 
 [tool.flet.app]
 path = "src"
+
+# Local extension that adds the app to Android's Share menu
+[tool.flet.dev_packages]
+flet-share-link = "extensions/flet_share_link"
 
 # Lets a download keep running, with a notification, outside the app
 [tool.flet.android.service."com.dexterous.flutterlocalnotifications.ForegroundService"]

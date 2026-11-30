@@ -31,6 +31,15 @@ class QuietLogger:
         print(message)
 
 
+AUDIO_EXTENSIONS = {"m4a", "mp3", "opus", "ogg", "aac", "flac", "wav"}
+
+
+def extract_link(text: str) -> str:
+    """Find the first web link in shared or pasted text."""
+    match = re.search(r"https?://[^\s<>\"']+", text or "", re.IGNORECASE)
+    return match.group(0).rstrip(".,;:!?)]}") if match else ""
+
+
 def format_bytes(num) -> str:
     if not num or num <= 0:
         return "—"
@@ -188,10 +197,15 @@ def merge_to_mp4(sources, output: Path, check=lambda: None, cues=None):
                 inputs.append(container)
                 found = getattr(container.streams, kind)
                 if not found:
+                    # A single-file video may simply be silent
+                    if kind == "audio" and (path, "video") in sources:
+                        continue
                     raise RuntimeError(f"No {kind} stream in the downloaded file")
                 source = found[0]
+                # opaque=True copies the stream as it is. Without it PyAV asks
+                # for an encoder (such as H.264) that Android doesn't include.
                 streams.append((index, container, source,
-                                target.add_stream_from_template(source)))
+                                target.add_stream_from_template(source, opaque=True)))
 
             text_stream = None
             if cues:
@@ -249,6 +263,11 @@ def copy_to_unique(source: Path, folder: Path, stem: str, ext: str) -> Path:
             handle = open(target, "xb")
         except FileExistsError:
             continue
+        except PermissionError:
+            # Android can hide a file left by an earlier install of the app
+            if number >= 20:
+                raise
+            continue
         try:
             with handle, open(source, "rb") as reader:
                 shutil.copyfileobj(reader, handle, 1024 * 1024)
@@ -295,6 +314,10 @@ class DownloadTask(threading.Thread):
         if self.quality == self.resolution:
             return self.quality
         return f"{self.quality} · got {self.resolution}"
+
+    @property
+    def cancelling(self) -> bool:
+        return self._cancel.is_set()
 
     @property
     def paused(self) -> bool:
@@ -418,7 +441,9 @@ class DownloadTask(threading.Thread):
             path = self.temp / f"part{index}-{part.get('format_id', 'x')}.{part['ext']}"
             part_info = {**info, **part}
             part_info.pop("requested_formats", None)
-            if not path.exists():
+            if path.exists():
+                done_bytes[index] = path.stat().st_size  # finished earlier
+            else:
                 success, _ = ydl.dl(str(path), part_info)
                 if not success:
                     raise RuntimeError("Connection lost while downloading")
@@ -438,7 +463,9 @@ class DownloadTask(threading.Thread):
         sidecar = None
 
         if self.quality == "Audio":
-            if part.get("vcodec") == "none" and not is_hls:
+            audio_file = (part.get("vcodec") == "none"
+                          or part.get("ext") in AUDIO_EXTENSIONS)
+            if audio_file and not is_hls:
                 output, ext = path, part["ext"]
             else:
                 merge_to_mp4([(path, "audio")], output, self.check)
@@ -450,6 +477,8 @@ class DownloadTask(threading.Thread):
                 sources = [(path, kind) for kind, codec
                            in (("video", "vcodec"), ("audio", "acodec"))
                            if part.get(codec) != "none"]
+                if part.get("ext") in AUDIO_EXTENSIONS and not is_hls:
+                    subtitle = None  # an audio-only link, keep it as it is
             ext = "mp4"
             embedded = False
             if subtitle:

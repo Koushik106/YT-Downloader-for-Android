@@ -4,8 +4,9 @@ import asyncio
 
 import flet as ft
 
-from engine import QUALITIES, DownloadTask, save_directory
+from engine import QUALITIES, DownloadTask, extract_link, save_directory
 from notifier import Notifier, create_wakelock, keep_awake
+from share import create_share_receiver
 
 RED = "#e53935"
 BG = "#121315"
@@ -26,6 +27,8 @@ def main(page: ft.Page):
     quality = "720p"
     notifier = Notifier(is_android)
     wakelock = create_wakelock(is_android)
+    receiver = create_share_receiver(is_android)
+    pending_link = ""  # shared while another download was running
 
     url_box = ft.TextField(
         hint_text="Paste a video link",
@@ -42,7 +45,7 @@ def main(page: ft.Page):
             return
         text = await ft.Clipboard().get()
         if text:
-            url_box.value = text.strip()
+            url_box.value = extract_link(text) or text.strip()
             page.update()
 
     paste_button = ft.IconButton(
@@ -86,6 +89,9 @@ def main(page: ft.Page):
         content=ft.Column([title, stage, bar, detail, controls], spacing=10),
     )
 
+    notice = ft.Text(visible=False, size=14, color="#ffb4ab",
+                     text_align=ft.TextAlign.CENTER)
+
     download_button = ft.FilledButton(
         content="Download",
         icon=ft.Icons.DOWNLOAD,
@@ -103,7 +109,7 @@ def main(page: ft.Page):
         if task and task.state == "running":
             task.cancel()
             cancel_button.disabled = pause_button.disabled = True
-            page.update()
+            render()
 
     def lock_url(locked: bool):
         url_box.read_only = paste_button.disabled = locked
@@ -123,7 +129,9 @@ def main(page: ft.Page):
         if task.state == "running":
             paused = task.paused
             stage.value = f"{'Paused' if paused else task.stage} {tag}"
-            if task.progress is not None:
+            if task.cancelling:
+                stage.value = "Cancelling..."
+            elif task.progress is not None:
                 stage.value += f"  {int(task.progress * 100)}%"
             bar.value = (task.progress or 0) if paused else task.progress
             detail.value = task.detail
@@ -154,7 +162,46 @@ def main(page: ft.Page):
         panel.visible = False
         page.update()
 
+    def show_notice(text: str):
+        notice.value = text
+        notice.visible = bool(text)
+
+    def load_link(link: str, keep_panel: bool = False):
+        """Put a shared link in the box, ready to download."""
+        nonlocal task
+        task = None  # stops a pending screen reset from clearing the link
+        lock_url(False)
+        url_box.value = link
+        if not keep_panel:
+            panel.visible = False
+        show_notice("Link received. Choose a quality, then tap Download.")
+        page.update()
+
+    def on_shared(text: str):
+        nonlocal pending_link
+        link = extract_link(text)
+        if not link:
+            show_notice("The shared text has no link.")
+        elif download_button.disabled:  # a download is running
+            pending_link = link
+            show_notice("New link received. It will appear after this download.")
+        else:
+            load_link(link)
+            return
+        page.update()
+
+    async def watch_shares():
+        while True:
+            try:
+                text = await receiver.take()
+                if text:
+                    on_shared(text)
+            except Exception as exc:
+                print(f"Could not read shared link: {exc}")
+            await asyncio.sleep(1)
+
     async def watch(current):
+        nonlocal pending_link
         await keep_awake(wakelock, True)
         await notifier.start(current)
         current.start()
@@ -172,17 +219,22 @@ def main(page: ft.Page):
         page.update()
         if current.state == "done":
             await asyncio.sleep(4)
-            if task is current:  # nothing new was started meanwhile
-                reset_for_next_link()
+            if task is not current:  # something new happened meanwhile
+                return
+            reset_for_next_link()
+        if pending_link and task is current:
+            link, pending_link = pending_link, ""
+            load_link(link, keep_panel=current.state == "failed")
 
     def start(e):
-        nonlocal task
+        nonlocal task, pending_link
         if download_button.disabled:
             return
-        link = (url_box.value or "").strip()
+        link = extract_link(url_box.value)
         lock_url(False)
+        show_notice("")
         panel.visible = True
-        if not link.lower().startswith(("http://", "https://")):
+        if not link:
             title.visible = controls.visible = False
             stage.value = "Paste a full link first"
             detail.value = "It should start with https://"
@@ -195,6 +247,8 @@ def main(page: ft.Page):
             stage.value, detail.value = "Can't save files", str(exc)
             page.update()
             return
+        url_box.value = link
+        pending_link = ""
         set_busy(True)
         cancel_button.disabled = pause_button.disabled = False
         render()
@@ -224,6 +278,7 @@ def main(page: ft.Page):
                         ft.Row([url_box, paste_button]),
                         ft.Text("Quality", weight=ft.FontWeight.BOLD),
                         chips,
+                        notice,
                         download_button,
                         panel,
                     ],
@@ -233,6 +288,9 @@ def main(page: ft.Page):
             )
         )
     )
+
+    if receiver:
+        page.run_task(watch_shares)
 
 
 ft.run(main)

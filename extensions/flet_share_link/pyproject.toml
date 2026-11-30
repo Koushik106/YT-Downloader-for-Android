@@ -1,0 +1,13 @@
+[project]
+name = "flet-share-link"
+version = "0.1.0"
+description = "Receive links shared from other Android apps"
+requires-python = ">=3.10"
+dependencies = ["flet>=1.1.4"]
+
+[tool.setuptools.package-data]
+"flutter.flet_share_link" = ["**/*"]
+
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"

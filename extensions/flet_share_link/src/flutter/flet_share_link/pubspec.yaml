@@ -1,0 +1,24 @@
+name: flet_share_link
+description: Receive links shared from other Android apps
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+  flutter: ">=3.38.1"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flet: ^1.1.4
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.koushik.flet_share_link
+        pluginClass: FletShareLinkPlugin
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
