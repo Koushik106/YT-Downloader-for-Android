@@ -40,6 +40,96 @@ def extract_link(text: str) -> str:
     return match.group(0).rstrip(".,;:!?)]}") if match else ""
 
 
+def _codec_name(codec) -> str:
+    codec = (codec or "").lower()
+    if codec in ("", "none"):
+        return ""
+    for start, name in (
+        ("av01", "AV1"),
+        ("vp09", "VP9"),
+        ("vp9", "VP9"),
+        ("avc", "H.264"),
+        ("h264", "H.264"),
+        ("hev", "H.265"),
+        ("hvc", "H.265"),
+        ("mp4a", "AAC"),
+        ("aac", "AAC"),
+        ("opus", "Opus"),
+        ("vorbis", "Vorbis"),
+        ("ec-3", "E-AC3"),
+        ("ac-3", "AC3"),
+    ):
+        if codec.startswith(start):
+            return name
+    return codec.split(".")[0]
+
+
+def describe_formats(info: dict) -> list:
+    """Turn yt-dlp's format list into simple rows for the picker."""
+    duration = info.get("duration") or 0
+    rows = []
+    for f in info.get("formats") or []:
+        if (
+            f.get("ext") == "mhtml"
+            or f.get("protocol") == "mhtml"
+            or "storyboard" in str(f.get("format_note", "")).lower()
+        ):
+            continue
+        vcodec, acodec = f.get("vcodec"), f.get("acodec")
+        has_video = vcodec not in (None, "none") or (vcodec is None and f.get("height"))
+        has_audio = acodec not in (None, "none")
+        if not has_video and not has_audio:
+            continue
+        size = f.get("filesize") or f.get("filesize_approx") or 0
+        estimated = False
+        if not size and f.get("tbr") and duration:
+            size, estimated = f["tbr"] * 1000 / 8 * duration, True
+        rows.append(
+            {
+                "id": str(f["format_id"]),
+                "kind": (
+                    "both"
+                    if has_video and has_audio
+                    else "video" if has_video else "audio"
+                ),
+                "height": f.get("height") or 0,
+                "fps": f.get("fps") or 0,
+                "vcodec": _codec_name(vcodec),
+                "acodec": _codec_name(acodec),
+                "ext": f.get("ext") or "",
+                "size": int(size or 0),
+                "estimated": estimated or not f.get("filesize"),
+                "rate": f.get("abr") or f.get("tbr") or 0,
+                "note": f.get("format_note") or "",
+            }
+        )
+    rows.sort(key=lambda r: (r["height"], r["fps"], r["rate"]), reverse=True)
+    return rows
+
+
+def list_formats(url: str) -> dict:
+    """Fetch the available formats for one video, like `yt-dlp -F`."""
+    import yt_dlp
+
+    options = {
+        "listformats": True,  # list only, don't pick a format
+        "noplaylist": True,
+        "extract_flat": "in_playlist",
+        "retries": 5,
+        "socket_timeout": 30,
+        "js_runtimes": {},
+        "logger": QuietLogger(),
+        "noprogress": True,
+    }
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") == "playlist":
+        raise RuntimeError("Playlists aren't supported. Paste a single video link.")
+    if info.get("is_live"):
+        raise RuntimeError("This is live")
+    return {"title": info.get("title") or "video", "formats": describe_formats(info)}
+
+
 def format_bytes(num) -> str:
     if not num or num <= 0:
         return "—"
@@ -64,27 +154,42 @@ def format_seconds(seconds) -> str:
 def simple_error(raw: str) -> str:
     msg = raw.lower()
     rules = [
-        (("http error 429", "too many requests"),
-         "Too many requests. Wait a while, then retry."),
+        (
+            ("http error 429", "too many requests"),
+            "Too many requests. Wait a while, then retry.",
+        ),
         (("not a bot",), "YouTube wants a bot check. Wait a while, then retry."),
-        (("confirm your age", "age-restricted"),
-         "Age-restricted videos can't be downloaded."),
-        (("private video", "members-only", "sign in"),
-         "This video needs a login. Only public videos are supported."),
-        (("not available in your country", "geo restrict", "geo-restrict"),
-         "This video is blocked in your region."),
-        (("live event", "premieres in", "is live"),
-         "Live streams and premieres aren't supported yet."),
-        (("video unavailable", "has been removed"),
-         "This video is unavailable or was removed."),
-        (("unsupported url", "not a valid url"),
-         "That link isn't valid or supported."),
-        (("requested format is not available", "no video formats"),
-         "No downloadable format found. Try another quality or update the app."),
+        (
+            ("confirm your age", "age-restricted"),
+            "Age-restricted videos can't be downloaded.",
+        ),
+        (
+            ("private video", "members-only", "sign in"),
+            "This video needs a login. Only public videos are supported.",
+        ),
+        (
+            ("not available in your country", "geo restrict", "geo-restrict"),
+            "This video is blocked in your region.",
+        ),
+        (
+            ("live event", "premieres in", "is live"),
+            "Live streams and premieres aren't supported yet.",
+        ),
+        (
+            ("video unavailable", "has been removed"),
+            "This video is unavailable or was removed.",
+        ),
+        (("unsupported url", "not a valid url"), "That link isn't valid or supported."),
+        (
+            ("requested format is not available", "no video formats"),
+            "No downloadable format found. Try another quality or update the app.",
+        ),
         (("no space left",), "Not enough free storage."),
         (("permission denied",), "The app isn't allowed to save the file."),
-        (("timed out", "failed to resolve", "connection", "network is unreachable"),
-         "Network problem. Check your internet and retry."),
+        (
+            ("timed out", "failed to resolve", "connection", "network is unreachable"),
+            "Network problem. Check your internet and retry.",
+        ),
     ]
     for needles, text in rules:
         if any(n in msg for n in needles):
@@ -143,7 +248,8 @@ def parse_subtitles(text: str, rolling: bool = False) -> list:
                 break
             clean = html.unescape(re.sub(r"<[^>]*>", "", lines[index])).strip()
             if clean and not (
-                index + 1 < len(lines) and clean.isdigit()
+                index + 1 < len(lines)
+                and clean.isdigit()
                 and TIMING.search(lines[index + 1])
             ):
                 body.append(clean)
@@ -204,8 +310,14 @@ def merge_to_mp4(sources, output: Path, check=lambda: None, cues=None):
                 source = found[0]
                 # opaque=True copies the stream as it is. Without it PyAV asks
                 # for an encoder (such as H.264) that Android doesn't include.
-                streams.append((index, container, source,
-                                target.add_stream_from_template(source, opaque=True)))
+                streams.append(
+                    (
+                        index,
+                        container,
+                        source,
+                        target.add_stream_from_template(source, opaque=True),
+                    )
+                )
 
             text_stream = None
             if cues:
@@ -240,7 +352,8 @@ def pick_subtitle(info: dict):
     manual = info.get("subtitles") or {}
     auto = info.get("automatic_captions") or {}
     candidates = [
-        (lang, manual[lang]) for lang in manual
+        (lang, manual[lang])
+        for lang in manual
         if lang == "en" or lang.startswith("en-")
     ] + [(lang, auto[lang]) for lang in ("en-orig", "en") if lang in auto]
     for lang, formats in candidates:
@@ -248,8 +361,12 @@ def pick_subtitle(info: dict):
         for ext in ("srt", "vtt"):
             for item in formats:
                 url = item.get("url") or ""
-                if (item.get("ext") == ext and url and "tlang=" not in url
-                        and not str(item.get("protocol", "")).startswith("m3u8")):
+                if (
+                    item.get("ext") == ext
+                    and url
+                    and "tlang=" not in url
+                    and not str(item.get("protocol", "")).startswith("m3u8")
+                ):
                     return {**item, "automatic": automatic}
     return None
 
@@ -281,11 +398,12 @@ def copy_to_unique(source: Path, folder: Path, stem: str, ext: str) -> Path:
 class DownloadTask(threading.Thread):
     """Runs one download. The UI reads the public attributes."""
 
-    def __init__(self, url: str, quality: str, folder: Path):
+    def __init__(self, url: str, quality: str, folder: Path, format_spec: str = ""):
         super().__init__(daemon=True)
         self.url = url
-        self.quality = quality
+        self.quality = quality  # a QUALITIES name, or "Custom" with a format_spec
         self.folder = folder
+        self.format_spec = format_spec  # e.g. "137+140", picked by the user
 
         self.state = "running"  # running, done, failed, cancelled
         self.stage = "Fetching video info"
@@ -300,13 +418,16 @@ class DownloadTask(threading.Thread):
         self._running = threading.Event()
         self._running.set()
         self._cancel = threading.Event()
+        self._failed = threading.Event()  # one of the parallel downloads failed
 
         base = os.environ.get("FLET_APP_STORAGE_TEMP") or tempfile.gettempdir()
-        key = hashlib.sha1(f"{url}|{quality}".encode()).hexdigest()[:12]
+        key = hashlib.sha1(f"{url}|{quality}|{format_spec}".encode()).hexdigest()[:12]
         self.temp = Path(base) / f"ytdl-{key}"
 
     @property
     def quality_label(self) -> str:
+        if self.quality == "Custom":
+            return f"Custom · {self.resolution}" if self.resolution else "Custom"
         if not self.resolution or self.quality == "Audio":
             return self.quality
         if self.quality == "Best":
@@ -339,16 +460,21 @@ class DownloadTask(threading.Thread):
             raise DownloadCancelled()
 
     def options(self) -> dict:
-        resolution = QUALITIES[self.quality]
-        sort = [f"res:{resolution}" if resolution else "res",
-                "vcodec:h264", "acodec:aac", "proto:https"]
+        resolution = QUALITIES.get(self.quality)
+        sort = [
+            f"res:{resolution}" if resolution else "res",
+            "vcodec:h264",
+            "acodec:aac",
+            "proto:https",
+        ]
         return {
-            "format": "ba[ext=m4a]/ba/b" if self.quality == "Audio"
-                      else "bv+ba/b/bv/ba",
+            "format": self.format_spec
+            or ("ba[ext=m4a]/ba/b" if self.quality == "Audio" else "bv+ba/b/bv/ba"),
             "format_sort": sort,
             "noplaylist": True,
             "extract_flat": "in_playlist",
             "continuedl": True,
+            "concurrent_fragment_downloads": 4,  # speeds up streamed (HLS/DASH) files
             "retries": 10,
             "fragment_retries": 10,
             "skip_unavailable_fragments": False,
@@ -386,6 +512,7 @@ class DownloadTask(threading.Thread):
             self.process(ydl, info)
 
     def process(self, ydl, info: dict):
+        import yt_dlp
         from yt_dlp.utils import sanitize_filename
 
         if info.get("_type") == "playlist":
@@ -403,51 +530,98 @@ class DownloadTask(threading.Thread):
                 self.resolution = f"{min(edges)}p"
         sizes = [p.get("filesize") or p.get("filesize_approx") or 0 for p in parts]
         total = sum(sizes) if all(sizes) else 0
-        current = {"index": 0}
-        done_bytes = {}
+        lock = threading.Lock()
+        done_bytes, totals, speeds = {}, {}, {}
 
-        def hook(data):
-            self.check()
-            index = current["index"]
-            have = data.get("downloaded_bytes") or 0
-            part_total = (data.get("total_bytes")
-                          or data.get("total_bytes_estimate") or 0)
-            if data.get("status") == "finished":
-                have = have or part_total
-            done_bytes[index] = have
+        def report():
+            """Combine the progress of every part. Call with the lock held."""
+            have = sum(done_bytes.values())
             if total:
-                have, whole = sum(done_bytes.values()), total
+                whole = total
                 self.progress = min(have / whole, 1.0)
+            elif len(totals) == len(parts):
+                whole = sum(totals.values())
+                self.progress = min(have / whole, 1.0) if whole else None
             else:
-                whole = part_total
-                self.progress = (
-                    (index + min(have / whole, 1.0)) / len(parts) if whole else None
-                )
-            speed = data.get("speed")
+                whole = 0
+                self.progress = None
+            speed = sum(speeds.values())
             eta = (max(whole - have, 0) / speed) if speed and whole else None
-            size = format_bytes(have)
-            if whole:
-                size += f" / {format_bytes(whole)}"
-            self.detail = f"{size}  •  {format_seconds(eta)} left"
+            text = format_bytes(have) + (f" / {format_bytes(whole)}" if whole else "")
+            if speed:
+                text += f"  •  {format_bytes(speed)}/s"
+            self.detail = f"{text}  •  {format_seconds(eta)} left"
 
-        ydl.add_progress_hook(hook)
+        def make_hook(index):
+            def hook(data):
+                self.check()
+                if self._failed.is_set():
+                    raise DownloadCancelled()
+                have = data.get("downloaded_bytes") or 0
+                part_total = (
+                    data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+                )
+                if data.get("status") == "finished":
+                    have = have or part_total
+                with lock:
+                    done_bytes[index] = have
+                    if part_total:
+                        totals[index] = part_total
+                    speeds[index] = (
+                        data.get("speed") or 0
+                        if data.get("status") == "downloading"
+                        else 0
+                    )
+                    report()
 
-        files = []
-        for index, part in enumerate(parts):
-            self.check()
-            current["index"] = index
-            audio = part.get("vcodec") == "none"
-            self.stage = "Downloading audio" if audio else "Downloading video"
-            path = self.temp / f"part{index}-{part.get('format_id', 'x')}.{part['ext']}"
-            part_info = {**info, **part}
-            part_info.pop("requested_formats", None)
-            if path.exists():
-                done_bytes[index] = path.stat().st_size  # finished earlier
-            else:
-                success, _ = ydl.dl(str(path), part_info)
-                if not success:
-                    raise RuntimeError("Connection lost while downloading")
-            files.append((path, part))
+            return hook
+
+        kinds = {"audio" if p.get("vcodec") == "none" else "video" for p in parts}
+        self.stage = (
+            "Downloading video + audio"
+            if len(kinds) == 2
+            else "Downloading audio" if kinds == {"audio"} else "Downloading video"
+        )
+        files = [None] * len(parts)
+        errors = []
+
+        def fetch(index, part):
+            try:
+                self.check()
+                path = (
+                    self.temp
+                    / f"part{index}-{part.get('format_id', 'x')}.{part['ext']}"
+                )
+                part_info = {**info, **part}
+                part_info.pop("requested_formats", None)
+                if path.exists():  # finished by an earlier try
+                    with lock:
+                        done_bytes[index] = totals[index] = path.stat().st_size
+                        report()
+                else:
+                    options = self.options()
+                    options["progress_hooks"] = [make_hook(index)]
+                    with yt_dlp.YoutubeDL(options) as worker:
+                        success, _ = worker.dl(str(path), part_info)
+                    if not success:
+                        raise RuntimeError("Connection lost while downloading")
+                files[index] = (path, part)
+            except BaseException as exc:
+                errors.append(exc)
+                self._failed.set()  # tells the other part to stop
+
+        # Video and audio download at the same time
+        workers = [
+            threading.Thread(target=fetch, args=item, daemon=True)
+            for item in enumerate(parts)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        if errors:
+            real = [e for e in errors if not isinstance(e, DownloadCancelled)]
+            raise (real or errors)[0]
 
         subtitle = None
         if self.quality != "Audio":
@@ -463,8 +637,9 @@ class DownloadTask(threading.Thread):
         sidecar = None
 
         if self.quality == "Audio":
-            audio_file = (part.get("vcodec") == "none"
-                          or part.get("ext") in AUDIO_EXTENSIONS)
+            audio_file = (
+                part.get("vcodec") == "none" or part.get("ext") in AUDIO_EXTENSIONS
+            )
             if audio_file and not is_hls:
                 output, ext = path, part["ext"]
             else:
@@ -474,9 +649,11 @@ class DownloadTask(threading.Thread):
             if len(files) == 2:
                 sources = [(files[0][0], "video"), (files[1][0], "audio")]
             else:
-                sources = [(path, kind) for kind, codec
-                           in (("video", "vcodec"), ("audio", "acodec"))
-                           if part.get(codec) != "none"]
+                sources = [
+                    (path, kind)
+                    for kind, codec in (("video", "vcodec"), ("audio", "acodec"))
+                    if part.get(codec) != "none"
+                ]
                 if part.get("ext") in AUDIO_EXTENSIONS and not is_hls:
                     subtitle = None  # an audio-only link, keep it as it is
             ext = "mp4"
@@ -507,8 +684,9 @@ class DownloadTask(threading.Thread):
         self.result = copy_to_unique(output, self.folder, stem, ext)
         if sidecar:
             try:
-                copy_to_unique(sidecar, self.folder, self.result.stem,
-                               sidecar.suffix[1:])
+                copy_to_unique(
+                    sidecar, self.folder, self.result.stem, sidecar.suffix[1:]
+                )
                 self.note = "Subtitles saved as a separate file"
             except OSError as exc:
                 print(f"Subtitle skipped: {exc}")

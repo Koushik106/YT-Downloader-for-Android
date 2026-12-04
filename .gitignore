@@ -1,25 +1,62 @@
+cat > .gitignore <<'EOF'
+# Python
 .venv/
 venv/
 __pycache__/
 *.py[cod]
-build/
-dist/
 *.egg-info/
+dist/
+build/
+
+# Flet / Flutter / Android build output
 .flet/
+.gradle/
+.dart_tool/
+local.properties
 *.apk
 *.aab
+
+# Secrets and keys
+.env
 *.jks
 *.keystore
-.env
+*.pem
+*.key
+*.p12
+*.pfx
+key.properties
+secrets*
 *cookies*.txt
-*.log
+*credentials*
+
+# Downloads and media
+Downloads/
+downloads/
 *.mp4
 *.m4a
 *.webm
 *.mp3
+*.mkv
+*.mov
+*.wav
+*.flac
+*.ogg
+*.opus
 *.srt
 *.vtt
 *.part
 *.ytdl
+
+# Logs
+*.log
+
+# Editor, OS and tool leftovers
 .vscode/
+.idea/
+*.swp
+.DS_Store
 Thumbs.db
+desktop.ini
+.claude/
+CLAUDE.md
+EOF
