@@ -25,10 +25,19 @@ Built with Python: [Flet](https://flet.dev) for the interface,
 - 🔄 **Auto reset.** The screen clears itself after a download, ready for the next link.
  
 ## 📱 Screens
- 
-| Home | Format picker |
-|------|---------------|
-| Link box, quality chips, Download button | Video / Audio tabs, size estimate, Done |
+
+<table>
+  <tr>
+    <th align="center">🏠 Home</th>
+    <th align="center">🎛️ Format picker</th>
+    <th align="center">⬇️ Downloading</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="https://github.com/user-attachments/assets/784c3b6c-896c-4643-8d83-b6b2f8009c96" width="240" alt="Home"></td>
+    <td align="center"><img src="https://github.com/user-attachments/assets/cd7c6242-ad7d-4660-b2f9-bff91b9ecd3a" width="240" alt="Format picker"></td>
+    <td align="center"><img src="https://github.com/user-attachments/assets/6aa8c685-ce42-4ca5-add9-6594367f1e9d" width="240" alt="Downloading"></td>
+  </tr>
+</table>
  
 ## ⬇️ Download
  
