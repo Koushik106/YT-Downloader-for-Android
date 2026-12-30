@@ -111,6 +111,8 @@ pyproject.toml  App name, version, permissions and dependencies
   desktop yt-dlp does. Newer yt-dlp versions help; rebuild to update it.
 - Some formats (for example AV1 or VP9) may not play in every video player.
   H.264 + AAC plays everywhere.
+- Can't play a downloaded file? Open it with [VLC](https://www.videolan.org/vlc/),
+  a free player for Android that handles almost any video or audio format.
 - Only public videos work. Age-restricted, private and members-only videos
   need a login, which the app does not support.
 - If downloads stop working, rebuild the app with the newest yt-dlp. Sites
