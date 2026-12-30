@@ -84,6 +84,10 @@ def describe_formats(info: dict) -> list:
         estimated = False
         if not size and f.get("tbr") and duration:
             size, estimated = f["tbr"] * 1000 / 8 * duration, True
+        note = f.get("format_note") or ""
+        named = re.match(r"(\d+)p", note)
+        edges = [e for e in (f.get("width"), f.get("height")) if e]
+        res = int(named.group(1)) if named else min(edges, default=0)
         rows.append(
             {
                 "id": str(f["format_id"]),
@@ -100,7 +104,8 @@ def describe_formats(info: dict) -> list:
                 "size": int(size or 0),
                 "estimated": estimated or not f.get("filesize"),
                 "rate": f.get("abr") or f.get("tbr") or 0,
-                "note": f.get("format_note") or "",
+                "note": note,
+                "res": res,
             }
         )
     rows.sort(key=lambda r: (r["height"], r["fps"], r["rate"]), reverse=True)

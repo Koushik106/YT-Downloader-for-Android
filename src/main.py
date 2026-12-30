@@ -366,9 +366,20 @@ def main(page: ft.Page):
             show_notice("No formats found for this link.")
             page.update()
             return
+            # Show only the quality chosen on the main screen
+        wanted = QUALITIES[quality]  # None for "Best" and "Audio"
+        filter_note = ""
+        available = {r["res"] for r in videos if r["res"]}
+        if wanted and available:
+            lower = [n for n in available if n <= wanted]
+            target = max(lower) if lower else min(available)
+            videos = [r for r in videos if r["res"] == target]
+            if target != wanted:
+                filter_note = f"{quality} isn't available. Showing {target}p."
+        audio_only = quality == "Audio" and bool(audios)
         by_id = {r["id"]: r for r in rows}
         pick = {"tab": "video", "video": None, "audio": None}
-        if custom:  # reopen with the current choice
+        if custom and custom["link"] == link:  # reopen with the current choice
             for part in custom["spec"].split("+"):
                 if part in by_id:
                     pick["video" if by_id[part]["kind"] != "audio" else "audio"] = part
@@ -376,7 +387,8 @@ def main(page: ft.Page):
         summary = ft.Text(size=13, color=MUTED, expand=True, max_lines=2)
         done_button = ft.FilledButton(content="Done", bgcolor=RED, color="#ffffff")
         tabs = ft.SegmentedButton(
-            selected=["video"],
+            selected=["audio" if audio_only else "video"],
+            visible=not audio_only,
             allow_multiple_selection=False,
             segments=[
                 ft.Segment(value="video", label=ft.Text("Video")),
@@ -527,6 +539,9 @@ def main(page: ft.Page):
                             size=16,
                             max_lines=2,
                             overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                        ft.Text(
+                            filter_note, size=13, color=MUTED, visible=bool(filter_note)
                         ),
                         ft.Row([tabs], alignment=ft.MainAxisAlignment.CENTER),
                         listing,
